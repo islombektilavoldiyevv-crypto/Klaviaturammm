@@ -1,0 +1,292 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: 21}
+      - name: Sources
+        run: |
+          get() { git init -q $2; cd $2; git fetch -q --depth 1 https://github.com/$1 $3; git checkout -q FETCH_HEAD; cd ..; }
+          get HeliBorg/HeliBoard app 106386356f0ff5b13ab6617bca4d1cea4d9513e6
+          get dkaraush/tinyasr asr 39021c5372df3d311c9968583c60331e03ab097b
+      - name: Voice code
+        run: |
+          cat > app/app/src/main/java/helium314/keyboard/latin/Voice.kt <<'EOF_F'
+          // SPDX-License-Identifier: GPL-3.0-only
+          package helium314.keyboard.latin
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.AudioFormat
+          import android.media.AudioRecord
+          import android.media.MediaRecorder
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.graphics.Color
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.ImageView
+          import android.widget.TextView
+          import helium314.keyboard.latin.common.ColorType
+          import helium314.keyboard.latin.settings.Settings
+          import android.widget.Toast
+          import androidx.core.content.ContextCompat
+          import org.json.JSONArray
+          import java.util.concurrent.Executors
+
+          object Asr {
+              init { System.loadLibrary("asrjni") }
+              external fun load(asr: ByteArray, vad: ByteArray): Long
+              external fun open(model: Long): Long
+              external fun push(session: Long, pcm: FloatArray, n: Int): String
+              external fun finish(session: Long): String
+              external fun close(session: Long)
+          }
+
+          class MicPermissionActivity : Activity() {
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+                  requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+              }
+              override fun onRequestPermissionsResult(c: Int, p: Array<out String>, r: IntArray) = finish()
+          }
+
+          object Voice {
+              private val main = Handler(Looper.getMainLooper())
+              private var strip: ViewGroup? = null
+              @JvmStatic @Volatile var active = false
+                  private set(v) { field = v; main.post { refresh() } }
+
+              @JvmStatic fun bind(ime: LatinIME, root: View) {
+                  strip = root.findViewById<View>(R.id.voice_button)?.parent as? ViewGroup
+                  root.findViewById<View>(R.id.voice_button)?.setOnClickListener { toggle(ime) }
+                  refresh()
+              }
+
+              private fun refresh() {
+                  val s = strip ?: return
+                  val color = Settings.getValues().mColors.get(ColorType.KEY_TEXT)
+                  val status = s.findViewById<TextView>(R.id.voice_status)
+                  for (i in 0 until s.childCount) {
+                      val c = s.getChildAt(i)
+                      if (c.id != R.id.voice_button && c.id != R.id.voice_status) c.alpha = if (active) 0f else 1f
+                  }
+                  status.setTextColor(color)
+                  status.visibility = if (active) View.VISIBLE else View.GONE
+                  s.findViewById<ImageView>(R.id.voice_button).setColorFilter(if (active) Color.RED else color)
+              }
+              @Volatile private var id = 0
+              private var model = 0L
+              private val worker = Executors.newSingleThreadExecutor()
+
+              @JvmStatic fun toggle(ime: LatinIME) {
+                  if (active) { active = false; return } // the worker commits the final text
+                  if (ContextCompat.checkSelfPermission(ime, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      ime.startActivity(Intent(ime, MicPermissionActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                      return
+                  }
+                  ime.mInputLogic.finishInput()
+                  ime.currentInputConnection?.finishComposingText()
+                  active = true
+                  val run = ++id
+                  
+                  worker.execute { record(ime, run) }
+              }
+
+              /** typing or closing the keyboard: keep what is on screen, drop the rest */
+              @JvmStatic fun cancel(ime: LatinIME) {
+                  if (!active) return
+                  active = false
+                  id++
+                  ime.currentInputConnection?.finishComposingText()
+              }
+
+              private fun toast(ime: LatinIME, s: String) { main.post { Toast.makeText(ime, s, Toast.LENGTH_SHORT).show() } }
+
+              @SuppressLint("MissingPermission")
+              private fun record(ime: LatinIME, run: Int) {
+                  var mic: AudioRecord? = null
+                  var session = 0L
+                  try {
+                      if (model == 0L) model = Asr.load(
+                          ime.assets.open("asr/uz.tzf").use { it.readBytes() },
+                          ime.assets.open("asr/vad.onnx").use { it.readBytes() })
+                      session = Asr.open(model)
+                      check(session != 0L) { "model yuklanmadi" }
+                      val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                      mic = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, AudioFormat.CHANNEL_IN_MONO,
+                          AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 64000))
+                      mic.startRecording()
+                      val buf = ShortArray(1600)
+                      val pcm = FloatArray(1600)
+                      while (active && run == id) {
+                          val n = mic.read(buf, 0, buf.size)
+                          check(n >= 0) { "mikrofon xatosi $n" }
+                          for (i in 0 until n) pcm[i] = buf[i] / 32768f
+                          show(ime, run, Asr.push(session, pcm, n))
+                      }
+                      mic.stop()
+                      show(ime, run, Asr.finish(session))
+                  } catch (e: Throwable) {
+                      toast(ime, "Ovoz: ${e.message}")
+                  } finally {
+                      mic?.release()
+                      if (session != 0L) Asr.close(session)
+                      if (run == id) active = false
+                  }
+              }
+
+              private fun words(a: JSONArray?) = (0 until (a?.length() ?: 0)).joinToString(" ") { a!!.getJSONObject(it).getString("text") }
+
+              private fun show(ime: LatinIME, run: Int, json: String) {
+                  if (json == "[]") return
+                  main.post {
+                      if (run != id) return@post
+                      val ic = ime.currentInputConnection ?: return@post
+                      val events = JSONArray(json)
+                      for (i in 0 until events.length()) {
+                          val e = events.getJSONObject(i)
+                          when (e.getString("type")) {
+                              "commit" -> words(e.optJSONArray("words")).let { if (it.isNotEmpty()) ic.commitText("$it ", 1) }
+                              "partial" -> ic.setComposingText(
+                                  listOf(words(e.optJSONArray("open")), words(e.optJSONArray("tail"))).filter { it.isNotEmpty() }.joinToString(" "), 1)
+                          }
+                      }
+                  }
+              }
+          }
+          EOF_F
+          cat > jni.c <<'EOF_F'
+          #include <jni.h>
+          #include <stdio.h>
+          #include "tinyasr.h"
+          #define F(n) Java_helium314_keyboard_latin_Asr_##n
+          static jstring str(JNIEnv *e, const char *s) { return (*e)->NewStringUTF(e, s ? s : "[]"); }
+          JNIEXPORT jlong JNICALL F(load)(JNIEnv *e, jobject o, jbyteArray a, jbyteArray v) {
+              char err[200] = "";
+              jbyte *ap = (*e)->GetByteArrayElements(e, a, 0), *vp = (*e)->GetByteArrayElements(e, v, 0);
+              tinyasr_models *m = tinyasr_load((const uint8_t *)ap, (*e)->GetArrayLength(e, a),
+                                               (const uint8_t *)vp, (*e)->GetArrayLength(e, v), err, sizeof err);
+              (*e)->ReleaseByteArrayElements(e, a, ap, JNI_ABORT);
+              (*e)->ReleaseByteArrayElements(e, v, vp, JNI_ABORT);
+              if (m) tinyasr_set_threads(m, 4); else fprintf(stderr, "tinyasr: %s\n", err);
+              return (jlong)(intptr_t)m;
+          }
+          JNIEXPORT jlong JNICALL F(open)(JNIEnv *e, jobject o, jlong m) {
+              char err[200] = "";
+              return (jlong)(intptr_t)tinyasr_session_new((void *)(intptr_t)m, "uz", NULL, 0, 0, err, sizeof err);
+          }
+          JNIEXPORT jstring JNICALL F(push)(JNIEnv *e, jobject o, jlong s, jfloatArray p, jint n) {
+              jfloat *d = (*e)->GetFloatArrayElements(e, p, 0);
+              const char *r = tinyasr_session_push((void *)(intptr_t)s, d, n);
+              (*e)->ReleaseFloatArrayElements(e, p, d, JNI_ABORT);
+              return str(e, r);
+          }
+          JNIEXPORT jstring JNICALL F(finish)(JNIEnv *e, jobject o, jlong s) { return str(e, tinyasr_session_finish((void *)(intptr_t)s)); }
+          JNIEXPORT void JNICALL F(close)(JNIEnv *e, jobject o, jlong s) { tinyasr_session_free((void *)(intptr_t)s); }
+          EOF_F
+          cat > patch.py <<'EOF_F'
+          import re
+          def sub(f, old, new):
+              s = open(f).read()
+              assert len(re.findall(old, s)) == 1, (f, old)
+              open(f, 'w').write(re.sub(old, lambda m: new(m), s))
+          J = 'app/src/main/java/helium314/keyboard/latin/'
+          L = J + 'LatinIME.java'
+          sub(L, r'if \(KeyCode\.VOICE_INPUT == event\.getKeyCode\(\)\) \{\s*mRichImm\.switchToShortcutIme\(this\);\s*\}',
+              lambda m: 'if (KeyCode.VOICE_INPUT == event.getKeyCode()) { Voice.toggle(this); return; }\n        if (event.getKeyCode() != KeyCode.SHIFT) Voice.cancel(this);')
+          sub(L, r'public void onFinishInputView\(final boolean finishingInput\) \{\s*StatsUtils', lambda m: m[0].replace('StatsUtils', 'Voice.cancel(this);\n        StatsUtils'))
+          sub(L, r'super\.onUpdateSelection\(oldSelStart[^;]*;', lambda m: m[0] + '\n        if (Voice.getActive()) return;')
+          sub(J + 'RichInputMethodManager.kt', r'val isShortcutImeReady get\(\) = shortcuts\.isNotEmpty\(\)', lambda m: 'val isShortcutImeReady get() = true')
+          M = 'app/src/main/AndroidManifest.xml'
+          sub(M, r'<uses-permission android:name="android.permission.VIBRATE" />', lambda m: m[0] + '\n    <uses-permission android:name="android.permission.RECORD_AUDIO" />')
+          sub(M, r'</application>', lambda m: '    <activity android:name="helium314.keyboard.latin.MicPermissionActivity" android:exported="false" android:theme="@android:style/Theme.Translucent.NoTitleBar" />\n    </application>')
+          sub('app/build.gradle.kts', r'abiFilters\.addAll\(listOf\([^)]*\)\)', lambda m: 'abiFilters.addAll(listOf("arm64-v8a"))')
+          R = 'app/src/main/res/layout/main_keyboard_frame.xml'
+          sub(R, r'android:orientation="vertical" >', lambda m: 'android:orientation="vertical"\n    android:paddingBottom="40dp" >')
+          S = 'app/src/main/java/helium314/keyboard/keyboard/KeyboardSwitcher.kt'
+          sub(S, r'else 0\) - stripHeight', lambda m: m[0] + ' - (stripContainer.parent as android.view.View).paddingBottom')
+          import glob
+          NAME = 'Ofline ovozli Klaviatura Developed by Islombek'
+          for f in glob.glob('app/src/*/res/values*/*.xml'):
+              s = open(f).read()
+              n = re.sub(r'(<string name="(?:english_ime_name|ime_settings)"[^>]*>).*?(</string>)', lambda m: m[1] + NAME + m[2], s)
+              if n != s: open(f, 'w').write(n)
+          sub('app/src/main/java/helium314/keyboard/settings/screens/AboutScreen.kt', r'stringResource\(R\.string\.version_text, BuildConfig\.VERSION_NAME\)',
+              lambda m: m[0] + ' + "\\nDeveloped by Islombek"')
+          mic = 'M54,30a9,9 0,0 1,9 9v14a9,9 0,0 1,-18 0v-14a9,9 0,0 1,9 -9z'
+          arc = 'M38,52a16,16 0,0 0,32 0M54,68v10M45,78h18'
+          open('app/src/main/res/drawable/mic_icon.xml', 'w').write(f'''<vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#FFFFFF" android:pathData="{mic}"/>
+              <path android:strokeColor="#FFFFFF" android:strokeWidth="4" android:strokeLineCap="round" android:pathData="{arc}"/>
+          </vector>''')
+          for n in ('ic_launcher', 'ic_launcher_round'):
+              open(f'app/src/main/res/mipmap-anydpi-v26/{n}.xml', 'w').write('''<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@android:color/black"/>
+              <foreground android:drawable="@drawable/mic_icon"/>
+              <monochrome android:drawable="@drawable/mic_icon"/>
+          </adaptive-icon>''')
+          X = 'app/src/main/res/layout/strip_container.xml'
+          x = open(X).read()
+          assert x.count('android:layout_width="match_parent"\n        android:layout_height="match_parent"') == 3
+          x = x.replace('android:layout_width="match_parent"\n        android:layout_height="match_parent"',
+              'android:layout_width="match_parent"\n        android:layout_height="match_parent"\n        android:layout_marginEnd="48dp"')
+          assert x.count('</FrameLayout>') == 1
+          open(X, 'w').write(x.replace('</FrameLayout>', """    <TextView
+                  android:id="@+id/voice_status"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:layout_marginEnd="48dp"
+                  android:gravity="center"
+                  android:textSize="16sp"
+                  android:text="Gapiring…"
+                  android:visibility="gone" />
+              <ImageView
+                  android:id="@+id/voice_button"
+                  android:layout_width="48dp"
+                  android:layout_height="match_parent"
+                  android:layout_gravity="end"
+                  android:padding="8dp"
+                  android:contentDescription="Ovoz bilan yozish"
+                  android:src="@drawable/mic_button" />
+          </FrameLayout>"""))
+          open('app/src/main/res/drawable/mic_button.xml', 'w').write("""<vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp" android:viewportWidth="60" android:viewportHeight="60">
+              <group android:translateX="-24" android:translateY="-25">
+                  <path android:fillColor="#FFFFFF" android:pathData="M54,30a9,9 0,0 1,9 9v14a9,9 0,0 1,-18 0v-14a9,9 0,0 1,9 -9z"/>
+                  <path android:strokeColor="#FFFFFF" android:strokeWidth="4" android:strokeLineCap="round" android:pathData="M38,52a16,16 0,0 0,32 0M54,68v10M45,78h18"/>
+              </group>
+          </vector>""")
+          sub(L, r'super\.setInputView\(view\);', lambda m: m[0] + '\n        Voice.bind(this, view);')
+          K = open(S).read()
+          K, n = re.subn(r'inputView\.stripContainer\.isVisible = (latinIME\.hasSuggestionStripView\(\)|Settings\.getValues\(\)\.isSecondaryStripVisible)', 'inputView.stripContainer.isVisible = true', K)
+          assert n == 3
+          open(S, 'w').write(K)
+          EOF_F
+          cd app && python3 ../patch.py
+      - name: Native library and model
+        run: |
+          NDK_VER=28.0.13004108
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;$NDK_VER" >/dev/null
+          rustup target add aarch64-linux-android
+          (cd asr && cargo build --release --features c-api --target aarch64-linux-android)
+          M=app/app/src/main
+          mkdir -p $M/jniLibs/arm64-v8a $M/assets/asr
+          $ANDROID_HOME/ndk/$NDK_VER/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang -shared -fPIC -O2 jni.c -Iasr/include asr/target/aarch64-linux-android/release/libtinyasr.a -lm -ldl -Wl,-z,max-page-size=16384 -o $M/jniLibs/arm64-v8a/libasrjni.so
+          gunzip -c asr/models/uz.tzf.gz > $M/assets/asr/uz.tzf
+          gunzip -c asr/models/silero_vad.onnx.gz > $M/assets/asr/vad.onnx
+      - name: Build
+        run: |
+          (cd app && ./gradlew assembleDebugNoMinify)
+          cp app/app/build/outputs/apk/debugNoMinify/*.apk "Ofline ovozli Klaviatura Developed by Islombek.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ofline ovozli Klaviatura Developed by Islombek
+          path: Ofline ovozli Klaviatura Developed by Islombek.apk
